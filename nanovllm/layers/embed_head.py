@@ -4,6 +4,7 @@ import torch.nn.functional as F
 import torch.distributed as dist
 
 from nanovllm.utils.context import get_context
+from nanovllm.kernel_config import use_custom_kernels
 
 
 class VocabParallelEmbedding(nn.Module):
@@ -58,7 +59,11 @@ class ParallelLMHead(VocabParallelEmbedding):
         if context.is_prefill:
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
-        logits = F.linear(x, self.weight)
+        if use_custom_kernels() and x.dtype == torch.float32 and self.weight.dtype == torch.float32:
+            from kernels_xpu import sgemm
+            logits = sgemm(x, self.weight.t().contiguous())
+        else:
+            logits = F.linear(x, self.weight)
         if self.tp_size > 1:
             all_logits = [torch.empty_like(logits) for _ in range(self.tp_size)] if self.tp_rank == 0 else None
             dist.gather(logits, all_logits, 0)

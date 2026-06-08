@@ -3,10 +3,23 @@ from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
+from nanovllm.kernel_config import use_custom_kernels
+
 
 def divide(numerator, denominator):
     assert numerator % denominator == 0
     return numerator // denominator
+
+
+def _custom_linear(x, weight, bias=None):
+    if use_custom_kernels() and x.dtype == torch.float32 and weight.dtype == torch.float32:
+        from kernels_xpu import sgemm
+        WT = weight.t().contiguous()
+        out = sgemm(x, WT)
+        if bias is not None:
+            out += bias
+        return out
+    return F.linear(x, weight, bias)
 
 
 class LinearBase(nn.Module):
@@ -48,7 +61,7 @@ class ReplicatedLinear(LinearBase):
         param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, self.weight, self.bias)
+        return _custom_linear(x, self.weight, self.bias)
 
 
 class ColumnParallelLinear(LinearBase):
@@ -70,7 +83,7 @@ class ColumnParallelLinear(LinearBase):
         param_data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, self.weight, self.bias)
+        return _custom_linear(x, self.weight, self.bias)
 
 
 class MergedColumnParallelLinear(ColumnParallelLinear):
@@ -150,7 +163,7 @@ class RowParallelLinear(LinearBase):
         param_data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = F.linear(x, self.weight, self.bias if self.tp_rank == 0 else None)
+        y = _custom_linear(x, self.weight, self.bias if self.tp_rank == 0 else None)
         if self.tp_size > 1:
             dist.all_reduce(y)
         return y

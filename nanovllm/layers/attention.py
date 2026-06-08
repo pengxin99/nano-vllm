@@ -5,6 +5,7 @@ import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 from nanovllm.utils.context import get_context
+from nanovllm.kernel_config import use_custom_kernels
 
 
 @triton.jit
@@ -64,12 +65,33 @@ class Attention(nn.Module):
         if context.is_prefill:
             if context.block_tables is not None:    # prefix cache
                 k, v = k_cache, v_cache
-            o = flash_attn_varlen_func(q, k, v,
-                                       max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
-                                       max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
-                                       softmax_scale=self.scale, causal=True, block_table=context.block_tables)
+            if use_custom_kernels() and context.block_tables is None:
+                o = self._flash_attn_custom(q, k, v, context)
+            else:
+                o = flash_attn_varlen_func(q, k, v,
+                                           max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
+                                           max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
+                                           softmax_scale=self.scale, causal=True, block_table=context.block_tables)
         else:    # decode
             o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
                                         cache_seqlens=context.context_lens, block_table=context.block_tables, 
                                         softmax_scale=self.scale, causal=True)
         return o
+
+    def _flash_attn_custom(self, q, k, v, context):
+        from kernels_xpu import flash_attention
+        B = context.cu_seqlens_q.shape[0] - 1
+        H = self.num_heads
+        D = self.head_dim
+        cu_q = context.cu_seqlens_q.tolist()
+        cu_k = context.cu_seqlens_k.tolist()
+        outputs = []
+        for i in range(B):
+            q_len = cu_q[i + 1] - cu_q[i]
+            k_len = cu_k[i + 1] - cu_k[i]
+            qi = q[cu_q[i]:cu_q[i + 1]].reshape(1, H, q_len, D).contiguous()
+            ki = k[cu_k[i]:cu_k[i + 1]].reshape(1, H, k_len, D).contiguous()
+            vi = v[cu_k[i]:cu_k[i + 1]].reshape(1, H, k_len, D).contiguous()
+            oi = flash_attention(qi, ki, vi, causal=True)
+            outputs.append(oi.reshape(-1, H * D))
+        return torch.cat(outputs, dim=0)
